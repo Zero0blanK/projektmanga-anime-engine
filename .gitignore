@@ -1,0 +1,4 @@
+upstream/
+engine/build/
+.gradle/
+.idea/

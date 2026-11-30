@@ -1,0 +1,10 @@
+apps/anime-engine is a separate program from ProjektManga (which is MIT-licensed) and is
+not linked into it.
+
+- spike/src/main/kotlin/eu/kanade/tachiyomi/animesource/** is ported from Aniyomi's
+  source-api (https://github.com/aniyomiorg/aniyomi, commit 97414446b8a9), licensed under
+  the Apache License 2.0. Changes: Android-app and multiplatform-only imports replaced so
+  it compiles on the JVM (see the header line in each file).
+- The build compiles against Suwayomi-Server (https://github.com/Suwayomi/Suwayomi-Server,
+  commit 4081b05f0245), licensed under the Mozilla Public License 2.0. Its code is fetched
+  by setup.ps1 and is not copied into this repository.

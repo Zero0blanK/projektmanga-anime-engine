@@ -20,9 +20,9 @@ jobs:
           java-version: '21'
       - name: Prepare the Suwayomi checkout
         run: bash setup.sh
-      - name: Build the engine jar
+      - name: Test and build the engine jar
         working-directory: upstream
-        run: ./gradlew :anime-engine:shadowJar -PengineVersion="${GITHUB_REF_NAME#v}" --no-daemon
+        run: ./gradlew :anime-engine:test :anime-engine:shadowJar -PengineVersion="${GITHUB_REF_NAME#v}" --no-daemon
       - name: Checksum
         working-directory: engine/build/release
         run: sha256sum *.jar > "$(ls *.jar).sha256"

@@ -22,6 +22,7 @@ dependencies {
     implementation(libs.injekt)
     // HttpServer in the anime source API serves local video to the player.
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    testImplementation(libs.bundles.sharedTest)
 }
 
 application {
@@ -29,6 +30,10 @@ application {
 }
 
 tasks {
+    test {
+        useJUnitPlatform()
+    }
+
     // The engine reads its version from its own jar's manifest.
     jar {
         manifest { attributes("Implementation-Version" to engineVersion) }

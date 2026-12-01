@@ -3,16 +3,24 @@ package engine
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.TimeStamp
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.animesource.online.ResolvableAnimeSource
+import eu.kanade.tachiyomi.animesource.online.UriType
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import okhttp3.Headers
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URLDecoder
@@ -27,6 +35,10 @@ data class SourceDto(
     val baseUrl: String,
     val supportsLatest: Boolean,
     val pkg: String,
+    val isConfigurable: Boolean = false,
+    val supportsRelated: Boolean = false,
+    val supportsUrlResolve: Boolean = false,
+    val hasIcon: Boolean = false,
 )
 
 @Serializable
@@ -37,6 +49,7 @@ data class ExtensionDto(
     val lib: String?,
     val nsfw: Boolean,
     val sources: List<SourceDto>,
+    val hasIcon: Boolean = false,
 )
 
 @Serializable
@@ -49,10 +62,16 @@ data class AnimeDto(
     val status: Int = 0,
     val author: String? = null,
     val artist: String? = null,
+    val backgroundUrl: String? = null,
+    val fetchType: String = "episodes",
+    val seasonNumber: Double = -1.0,
 )
 
 @Serializable
-data class PageDto(val animes: List<AnimeDto>, val hasNextPage: Boolean)
+data class PageDto(
+    val animes: List<AnimeDto>,
+    val hasNextPage: Boolean,
+)
 
 @Serializable
 data class EpisodeDto(
@@ -61,10 +80,24 @@ data class EpisodeDto(
     val episodeNumber: Float,
     val dateUpload: Long,
     val scanlator: String? = null,
+    val filler: Boolean = false,
+    val summary: String? = null,
+    val previewUrl: String? = null,
 )
 
 @Serializable
-data class TrackDto(val url: String, val lang: String)
+data class TrackDto(
+    val url: String,
+    val lang: String,
+)
+
+@Serializable
+data class TimestampDto(
+    val start: Double,
+    val end: Double,
+    val name: String,
+    val type: String,
+)
 
 @Serializable
 data class VideoDto(
@@ -72,191 +105,518 @@ data class VideoDto(
     val quality: String,
     val headers: Map<String, String>,
     val subtitles: List<TrackDto>,
+    val audioTracks: List<TrackDto> = emptyList(),
+    val preferred: Boolean = false,
+    val resolution: Int? = null,
+    val bitrate: Int? = null,
+    val timestamps: List<TimestampDto> = emptyList(),
+    val hoster: String? = null,
 )
 
 @Serializable
-data class InstallBody(val apkUrl: String, val pkg: String)
+data class RelatedAnimeDto(
+    val name: String,
+    val animes: List<AnimeDto>,
+)
 
 @Serializable
-data class ItemBody(val url: String, val title: String = "", val name: String = "")
+data class ResolveUrlBody(val url: String)
+
+@Serializable
+data class ResolvedUrlDto(
+    val type: String,
+    val anime: AnimeDto? = null,
+    val episode: EpisodeDto? = null,
+)
+
+@Serializable
+data class HealthDto(
+    val ok: Boolean,
+    val version: String,
+    val uptimeMs: Long,
+    val extensions: Int,
+    val sources: Int,
+    val failedExtensions: Map<String, String> = emptyMap(),
+    val capabilities: List<String> = ENGINE_CAPABILITIES,
+)
+
+@Serializable
+data class InstallBody(
+    val apkUrl: String,
+    val pkg: String,
+)
+
+@Serializable
+data class ItemBody(
+    val url: String,
+    val title: String = "",
+    val name: String = "",
+    val thumbnailUrl: String? = null,
+)
 
 @Serializable
 data class ErrorDto(val error: String)
+
+private val ENGINE_CAPABILITIES =
+    listOf(
+        "filters",
+        "audioTracks",
+        "timestamps",
+        "preferences",
+        "icons",
+        "seasons",
+        "related",
+        "resolveUrl",
+        "localHttpServer",
+    )
 
 private val json =
     Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        classDiscriminator = "type"
     }
 
 private const val OK = "{\"ok\":true}"
-private val HEALTH = "{\"ok\":true,\"version\":\"$ENGINE_VERSION\"}"
-private const val MAX_BODY_BYTES = 64 * 1024
+private const val MAX_BODY_BYTES = 128 * 1024
+private val REQUEST_TIMEOUT_MS: Long =
+    System.getenv("ANIME_ENGINE_REQUEST_TIMEOUT_MS")?.toLongOrNull()?.coerceIn(5_000L, 180_000L) ?: 45_000L
+private val VIDEOS_TIMEOUT_MS: Long =
+    System.getenv("ANIME_ENGINE_VIDEOS_TIMEOUT_MS")?.toLongOrNull()?.coerceIn(10_000L, 240_000L) ?: 90_000L
 
-private fun SAnime.dto() = AnimeDto(url, title, thumbnail_url, description, genre, status, author, artist)
+private fun SAnime.safeUrl(): String = runCatching { url }.getOrDefault("")
+
+private fun SAnime.safeTitle(): String = runCatching { title }.getOrDefault("")
+
+private fun SEpisode.safeUrl(): String = runCatching { url }.getOrDefault("")
+
+private fun SEpisode.safeName(): String = runCatching { name }.getOrDefault("")
+
+private fun SAnime.dto() =
+    AnimeDto(
+        url = safeUrl(),
+        title = safeTitle(),
+        thumbnailUrl = thumbnail_url,
+        description = description,
+        genre = genre,
+        status = status,
+        author = author,
+        artist = artist,
+        backgroundUrl = background_url,
+        fetchType = if (fetch_type == FetchType.Seasons) "seasons" else "episodes",
+        seasonNumber = season_number,
+    )
+
+private fun SEpisode.dto() =
+    EpisodeDto(
+        url = safeUrl(),
+        name = safeName(),
+        episodeNumber = episode_number,
+        dateUpload = date_upload,
+        scanlator = scanlator,
+        filler = fillermark,
+        summary = summary,
+        previewUrl = preview_url,
+    )
 
 private fun AnimesPage.dto() = PageDto(animes.map { it.dto() }, hasNextPage)
 
-private class HttpError(val status: Int, message: String) : Exception(message)
+private fun Headers?.toHeaderMap(): Map<String, String> =
+    this?.toMultimap()?.mapValues { it.value.joinToString(", ") }.orEmpty()
+
+private fun TimeStamp.dto() = TimestampDto(start = start, end = end, name = name, type = type.name)
+
+private class HttpError(
+    val status: Int,
+    message: String,
+) : Exception(message)
+
+private sealed interface ResponsePayload {
+    data class JsonText(val body: String) : ResponsePayload
+    data class Binary(val bytes: ByteArray, val contentType: String, val cacheControl: String? = null) : ResponsePayload
+}
 
 /**
  * The engine's API: JSON over HTTP on the loopback interface only, every request carrying
- * the bearer token the app generated. The app is the only client; it maps these shapes onto
- * its own AnimeSource contract.
+ * the bearer token the app generated. Uses JDK 21 virtual threads so concurrent slow upstream
+ * requests never exhaust the server executor.
  */
-class Api(private val extensions: Extensions, private val token: String) {
+class Api(
+    private val extensions: ExtensionStore,
+    private val token: String,
+    private val startedAtMs: Long = System.currentTimeMillis(),
+) {
     fun start(port: Int): HttpServer {
         val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0)
-        server.executor = Executors.newFixedThreadPool(16)
+        server.executor = Executors.newVirtualThreadPerTaskExecutor()
         server.createContext("/") { exchange -> exchange.use { handle(it) } }
         server.start()
         return server
     }
 
-    private fun authorised(exchange: HttpExchange): Boolean {
-        val given = exchange.requestHeaders.getFirst("Authorization")?.removePrefix("Bearer ") ?: return false
-        return MessageDigest.isEqual(given.toByteArray(), token.toByteArray())
+    internal fun authorised(exchange: HttpExchange): Boolean {
+        val header = exchange.requestHeaders.getFirst("Authorization") ?: return false
+        if (!header.startsWith("Bearer ")) return false
+        val given = header.substring("Bearer ".length)
+        return MessageDigest.isEqual(given.toByteArray(Charsets.UTF_8), token.toByteArray(Charsets.UTF_8))
     }
 
     private fun handle(exchange: HttpExchange) {
-        val (status, body) =
+        val (status, payload) =
             try {
                 if (!authorised(exchange)) throw HttpError(401, "Unauthorised")
-                200 to route(exchange.requestMethod, exchange.requestURI.rawPath.trim('/').split('/'), exchange)
+                val rawPath = exchange.requestURI.rawPath.trim('/')
+                val segments =
+                    if (rawPath.isEmpty()) {
+                        emptyList()
+                    } else {
+                        rawPath.split('/').map { decodeSegment(it) }
+                    }
+                200 to route(exchange.requestMethod, segments, exchange)
             } catch (error: HttpError) {
-                error.status to errorJson(error.message)
+                error.status to ResponsePayload.JsonText(errorJson(error.message))
             } catch (error: ExtensionError) {
-                400 to errorJson(error.message)
+                400 to ResponsePayload.JsonText(errorJson(error.message))
+            } catch (error: IllegalArgumentException) {
+                400 to ResponsePayload.JsonText(errorJson(error.message))
+            } catch (error: TimeoutCancellationException) {
+                504 to ResponsePayload.JsonText(errorJson("Upstream source timed out"))
+            } catch (error: VirtualMachineError) {
+                throw error
             } catch (error: Throwable) {
-                // The extension's own failure: site down, layout changed, a missing Android class.
-                502 to errorJson("${error::class.simpleName}: ${error.message}")
+                // Extension failure: site down, layout changed, or missing Android class/method (LinkageError).
+                System.err.println(
+                    "Extension error on ${exchange.requestMethod} ${exchange.requestURI.rawPath}: " +
+                        "${error::class.simpleName}: ${error.message}",
+                )
+                502 to ResponsePayload.JsonText(errorJson("${error::class.simpleName}: ${error.message}"))
             }
-        val bytes = body.toByteArray()
-        exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
-        exchange.sendResponseHeaders(status, bytes.size.toLong())
-        exchange.responseBody.write(bytes)
+
+        when (payload) {
+            is ResponsePayload.JsonText -> {
+                val bytes = payload.body.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+                exchange.responseHeaders.add("Cache-Control", "no-store")
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.write(bytes)
+            }
+            is ResponsePayload.Binary -> {
+                exchange.responseHeaders.add("Content-Type", payload.contentType)
+                if (payload.cacheControl != null) {
+                    exchange.responseHeaders.add("Cache-Control", payload.cacheControl)
+                }
+                exchange.sendResponseHeaders(status, payload.bytes.size.toLong())
+                exchange.responseBody.write(payload.bytes)
+            }
+        }
     }
 
     private fun errorJson(message: String?) = json.encodeToString(ErrorDto.serializer(), ErrorDto(message.orEmpty()))
 
-    private fun query(exchange: HttpExchange): Map<String, String> =
-        exchange.requestURI.rawQuery
-            .orEmpty()
+    private fun decodeSegment(raw: String): String =
+        runCatching { URLDecoder.decode(raw, Charsets.UTF_8) }
+            .getOrElse { throw HttpError(400, "Malformed URL encoding") }
+
+    private fun query(exchange: HttpExchange): Map<String, String> {
+        val raw = exchange.requestURI.rawQuery.orEmpty()
+        if (raw.isEmpty()) return emptyMap()
+        return raw
             .split('&')
             .filter { '=' in it }
-            .associate {
-                val (key, value) = it.split('=', limit = 2)
-                URLDecoder.decode(key, Charsets.UTF_8) to URLDecoder.decode(value, Charsets.UTF_8)
+            .associate { pair ->
+                val (key, value) = pair.split('=', limit = 2)
+                decodeSegment(key) to decodeSegment(value)
             }
+    }
 
     private fun <T> body(
         exchange: HttpExchange,
         serializer: KSerializer<T>,
-    ): T =
-        runCatching { json.decodeFromString(serializer, exchange.requestBody.readNBytes(MAX_BODY_BYTES).decodeToString()) }
+    ): T {
+        val bytes = exchange.requestBody.readNBytes(MAX_BODY_BYTES + 1)
+        if (bytes.size > MAX_BODY_BYTES) {
+            throw HttpError(413, "Request body exceeds ${MAX_BODY_BYTES / 1024} KB limit")
+        }
+        return runCatching { json.decodeFromString(serializer, bytes.decodeToString()) }
             .getOrElse { throw HttpError(400, "Invalid request body") }
+    }
 
     private fun sourceOf(id: String): AnimeCatalogueSource =
         id.toLongOrNull()?.let { extensions.source(it) } ?: throw HttpError(404, "No installed source $id")
 
     private fun page(exchange: HttpExchange) = query(exchange)["page"]?.toIntOrNull()?.coerceIn(1, 10_000) ?: 1
 
+    private fun extensionDto(
+        ext: InstalledExtension,
+        sources: List<AnimeCatalogueSource>,
+    ): ExtensionDto {
+        val iconPresent = extensions.hasIcon(ext.pkg)
+        return ExtensionDto(
+            pkg = ext.pkg,
+            name = ext.name,
+            version = ext.version,
+            lib = ext.lib,
+            nsfw = ext.nsfw,
+            sources = sources.map { it.dto(ext.pkg, iconPresent) },
+            hasIcon = iconPresent,
+        )
+    }
+
     private fun extensionJson(pkg: String): ExtensionDto {
-        val (ext, sources) = extensions.list().first { it.first.pkg == pkg }
-        return ExtensionDto(ext.pkg, ext.name, ext.version, ext.lib, ext.nsfw, sources.map { it.dto(ext.pkg) })
+        val (ext, sources) =
+            extensions.list().firstOrNull { it.first.pkg == pkg }
+                ?: throw HttpError(404, "Extension $pkg is not installed")
+        return extensionDto(ext, sources)
     }
 
     private fun route(
         method: String,
         path: List<String>,
         exchange: HttpExchange,
-    ): String =
+    ): ResponsePayload =
         when {
-            method == "GET" && path == listOf("health") -> HEALTH
+            method == "GET" && path == listOf("health") -> {
+                val all = extensions.list()
+                val health =
+                    HealthDto(
+                        ok = true,
+                        version = ENGINE_VERSION,
+                        uptimeMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L),
+                        extensions = all.size,
+                        sources = all.sumOf { it.second.size },
+                        failedExtensions = extensions.loadErrors(),
+                    )
+                ResponsePayload.JsonText(json.encodeToString(HealthDto.serializer(), health))
+            }
             method == "GET" && path == listOf("extensions") ->
-                json.encodeToString(
-                    ListSerializer(ExtensionDto.serializer()),
-                    extensions.list().map { extensionJson(it.first.pkg) },
+                ResponsePayload.JsonText(
+                    json.encodeToString(
+                        ListSerializer(ExtensionDto.serializer()),
+                        extensions.list().map { (ext, sources) -> extensionDto(ext, sources) },
+                    ),
                 )
             method == "POST" && path == listOf("extensions") -> {
                 val install = body(exchange, InstallBody.serializer())
                 val installed = extensions.install(install.apkUrl, install.pkg)
-                json.encodeToString(ExtensionDto.serializer(), extensionJson(installed.pkg))
+                ResponsePayload.JsonText(json.encodeToString(ExtensionDto.serializer(), extensionJson(installed.pkg)))
             }
             method == "DELETE" && path.size == 2 && path[0] == "extensions" -> {
                 extensions.remove(path[1])
-                OK
+                ResponsePayload.JsonText(OK)
             }
-            path.size == 3 && path[0] == "sources" -> sourceRoute(method, sourceOf(path[1]), path[2], exchange)
+            method == "GET" && path.size == 3 && path[0] == "extensions" && path[2] == "icon" -> {
+                val icon = extensions.icon(path[1]) ?: throw HttpError(404, "No icon for ${path[1]}")
+                ResponsePayload.Binary(icon.bytes, icon.contentType, cacheControl = "public, max-age=86400")
+            }
+            path.size == 3 && path[0] == "sources" ->
+                ResponsePayload.JsonText(sourceRoute(method, sourceOf(path[1]), path[2], exchange))
             else -> throw HttpError(404, "Not found")
         }
 
-    private fun AnimeCatalogueSource.dto(pkg: String) =
-        SourceDto(id.toString(), name, lang, (this as? AnimeHttpSource)?.baseUrl.orEmpty(), supportsLatest, pkg)
+    private fun AnimeCatalogueSource.dto(
+        pkg: String,
+        hasIcon: Boolean,
+    ) = SourceDto(
+        id = id.toString(),
+        name = name,
+        lang = lang,
+        baseUrl = runCatching { (this as? AnimeHttpSource)?.baseUrl }.getOrNull().orEmpty(),
+        supportsLatest = supportsLatest,
+        pkg = pkg,
+        isConfigurable = this is ConfigurableAnimeSource,
+        supportsRelated = supportsRelatedAnime,
+        supportsUrlResolve = this is ResolvableAnimeSource,
+        hasIcon = hasIcon,
+    )
 
     private fun sourceRoute(
         method: String,
         source: AnimeCatalogueSource,
         action: String,
         exchange: HttpExchange,
-    ): String =
-        runBlocking {
-            when {
-                method == "GET" && action == "popular" ->
-                    json.encodeToString(PageDto.serializer(), source.getPopularAnime(page(exchange)).dto())
-                method == "GET" && action == "latest" ->
-                    json.encodeToString(PageDto.serializer(), source.getLatestUpdates(page(exchange)).dto())
-                method == "GET" && action == "search" -> {
-                    val result = source.getSearchAnime(page(exchange), query(exchange)["q"].orEmpty(), AnimeFilterList())
-                    json.encodeToString(PageDto.serializer(), result.dto())
+    ): String {
+        val timeoutMs = if (action == "videos") VIDEOS_TIMEOUT_MS else REQUEST_TIMEOUT_MS
+        return runBlocking {
+            withTimeout(timeoutMs) {
+                when {
+                    method == "GET" && action == "popular" ->
+                        json.encodeToString(PageDto.serializer(), source.getPopularAnime(page(exchange)).dto())
+
+                    method == "GET" && action == "latest" -> {
+                        if (!source.supportsLatest) throw HttpError(400, "Source ${source.id} does not support latest updates")
+                        json.encodeToString(PageDto.serializer(), source.getLatestUpdates(page(exchange)).dto())
+                    }
+
+                    method == "GET" && action == "filters" ->
+                        json.encodeToString(ListSerializer(FilterDto.serializer()), serializeFilters(source))
+
+                    method == "GET" && action == "search" -> {
+                        val result = source.getSearchAnime(page(exchange), query(exchange)["q"].orEmpty(), AnimeFilterList())
+                        json.encodeToString(PageDto.serializer(), result.dto())
+                    }
+
+                    method == "POST" && action == "search" -> {
+                        val req = body(exchange, SearchBody.serializer())
+                        val filters = applyFilterChanges(source, req.filters)
+                        val result = source.getSearchAnime(page(exchange), req.query, filters)
+                        json.encodeToString(PageDto.serializer(), result.dto())
+                    }
+
+                    method == "GET" && action == "preferences" ->
+                        json.encodeToString(ListSerializer(PreferenceDto.serializer()), listSourcePreferences(source))
+
+                    method == "POST" && action == "preferences" -> {
+                        val update = body(exchange, PreferenceUpdateBody.serializer())
+                        val changed = updateSourcePreference(source, update)
+                        val refreshed =
+                            if (changed) {
+                                val pkg = extensions.packageOf(source.id)
+                                if (pkg != null) {
+                                    extensions.reload(pkg).firstOrNull { it.id == source.id } ?: source
+                                } else {
+                                    source
+                                }
+                            } else {
+                                source
+                            }
+                        json.encodeToString(ListSerializer(PreferenceDto.serializer()), listSourcePreferences(refreshed))
+                    }
+
+                    method == "POST" && action == "details" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        val anime =
+                            SAnime.create().apply {
+                                url = item.url
+                                title = item.title
+                                thumbnail_url = item.thumbnailUrl
+                            }
+                        val details = fetchAnimeDetailsCompat(source, anime)
+                        if (details.safeUrl().isBlank()) details.url = item.url
+                        if (details.safeTitle().isBlank()) details.title = item.title
+                        if (details.thumbnail_url.isNullOrBlank() && !item.thumbnailUrl.isNullOrBlank()) {
+                            details.thumbnail_url = item.thumbnailUrl
+                        }
+                        json.encodeToString(AnimeDto.serializer(), details.dto())
+                    }
+
+                    method == "POST" && action == "episodes" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        val anime =
+                            SAnime.create().apply {
+                                url = item.url
+                                title = item.title
+                            }
+                        val episodes = fetchEpisodesCompat(source, anime).map { it.dto() }
+                        json.encodeToString(ListSerializer(EpisodeDto.serializer()), episodes)
+                    }
+
+                    method == "POST" && action == "seasons" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        val anime =
+                            SAnime.create().apply {
+                                url = item.url
+                                title = item.title
+                            }
+                        val seasons = fetchSeasonsCompat(source, anime).map { it.dto() }
+                        json.encodeToString(ListSerializer(AnimeDto.serializer()), seasons)
+                    }
+
+                    method == "POST" && action == "related" -> {
+                        if (!source.supportsRelatedAnime) {
+                            return@withTimeout json.encodeToString(ListSerializer(RelatedAnimeDto.serializer()), emptyList())
+                        }
+                        val item = body(exchange, ItemBody.serializer())
+                        val anime =
+                            SAnime.create().apply {
+                                url = item.url
+                                title = item.title
+                            }
+                        val related =
+                            source.getRelatedAnimeList(anime).map { relation ->
+                                RelatedAnimeDto(name = relation.name, animes = relation.animes.map { it.dto() })
+                            }
+                        json.encodeToString(ListSerializer(RelatedAnimeDto.serializer()), related)
+                    }
+
+                    method == "POST" && action == "resolve-url" -> {
+                        if (source !is ResolvableAnimeSource) {
+                            throw HttpError(400, "Source ${source.id} does not support URL resolution")
+                        }
+                        val req = body(exchange, ResolveUrlBody.serializer())
+                        val resolved =
+                            when (source.getUriType(req.url)) {
+                                UriType.Anime -> ResolvedUrlDto("anime", anime = source.getAnime(req.url)?.dto())
+                                UriType.Episode -> ResolvedUrlDto("episode", episode = source.getEpisode(req.url)?.dto())
+                                UriType.Unknown -> ResolvedUrlDto("unknown")
+                            }
+                        json.encodeToString(ResolvedUrlDto.serializer(), resolved)
+                    }
+
+                    method == "POST" && action == "videos" -> {
+                        val item = body(exchange, ItemBody.serializer())
+                        val episode =
+                            SEpisode.create().apply {
+                                url = item.url
+                                name = item.name
+                            }
+                        val videos =
+                            resolveEpisodeVideos(source, episode, extensions.localServers).map { resolved ->
+                                val video = resolved.video
+                                VideoDto(
+                                    url = video.videoUrl,
+                                    quality = video.videoTitle,
+                                    headers = resolved.effectiveHeaders.toHeaderMap(),
+                                    subtitles = video.subtitleTracks.filter { hasUsableVideoUrl(it.url) }.map { TrackDto(it.url, it.lang) },
+                                    audioTracks = video.audioTracks.filter { hasUsableVideoUrl(it.url) }.map { TrackDto(it.url, it.lang) },
+                                    preferred = video.preferred,
+                                    resolution = video.resolution,
+                                    bitrate = video.bitrate,
+                                    timestamps = video.timestamps.map { it.dto() },
+                                    hoster = resolved.hosterName,
+                                )
+                            }
+                        json.encodeToString(ListSerializer(VideoDto.serializer()), videos)
+                    }
+
+                    else -> throw HttpError(404, "Not found")
                 }
-                method == "POST" && action == "details" -> {
-                    val item = body(exchange, ItemBody.serializer())
-                    val anime =
-                        SAnime.create().apply {
-                            url = item.url
-                            title = item.title
-                        }
-                    val details = source.getAnimeDetails(anime)
-                    details.url = item.url
-                    if (!details.isTitleInitialized()) details.title = item.title
-                    json.encodeToString(AnimeDto.serializer(), details.dto())
-                }
-                method == "POST" && action == "episodes" -> {
-                    val item = body(exchange, ItemBody.serializer())
-                    val anime =
-                        SAnime.create().apply {
-                            url = item.url
-                            title = item.title
-                        }
-                    val episodes =
-                        source.getEpisodeList(anime).map {
-                            EpisodeDto(it.url, it.name, it.episode_number, it.date_upload, it.scanlator)
-                        }
-                    json.encodeToString(ListSerializer(EpisodeDto.serializer()), episodes)
-                }
-                method == "POST" && action == "videos" -> {
-                    val item = body(exchange, ItemBody.serializer())
-                    val episode =
-                        SEpisode.create().apply {
-                            url = item.url
-                            name = item.name
-                        }
-                    val videos =
-                        videosOf(source, episode).filter { it.videoUrl.isNotBlank() }.map { video ->
-                            VideoDto(
-                                url = video.videoUrl,
-                                quality = video.videoTitle,
-                                headers = video.headers?.toMultimap()?.mapValues { it.value.joinToString(", ") }.orEmpty(),
-                                subtitles = video.subtitleTracks.map { TrackDto(it.url, it.lang) },
-                            )
-                        }
-                    json.encodeToString(ListSerializer(VideoDto.serializer()), videos)
-                }
-                else -> throw HttpError(404, "Not found")
             }
         }
+    }
 }
 
-/** SAnime.title is lateinit in the implementation; a details page may never set it. */
-private fun SAnime.isTitleInitialized(): Boolean = runCatching { title.isNotEmpty() }.getOrDefault(false)
+/** Supports both classic `getAnimeDetails` and lib 17 `getAnimeEpisodeUpdate`. */
+@Suppress("DEPRECATION")
+private suspend fun fetchAnimeDetailsCompat(
+    source: AnimeCatalogueSource,
+    anime: SAnime,
+): SAnime =
+    try {
+        source.getAnimeDetails(anime)
+    } catch (_: UnsupportedOperationException) {
+        source.getAnimeEpisodeUpdate(anime, emptyList(), fetchDetails = true, fetchEpisodes = false).anime
+    }
+
+/** Supports both classic `getEpisodeList` and lib 17 `getAnimeEpisodeUpdate`. */
+@Suppress("DEPRECATION")
+private suspend fun fetchEpisodesCompat(
+    source: AnimeCatalogueSource,
+    anime: SAnime,
+): List<SEpisode> =
+    try {
+        source.getEpisodeList(anime)
+    } catch (_: UnsupportedOperationException) {
+        source.getAnimeEpisodeUpdate(anime, emptyList(), fetchDetails = false, fetchEpisodes = true).episodes
+    }
+
+/** Supports both classic `getSeasonList` and lib 17 `getAnimeSeasonUpdate`. */
+@Suppress("DEPRECATION")
+private suspend fun fetchSeasonsCompat(
+    source: AnimeCatalogueSource,
+    anime: SAnime,
+): List<SAnime> =
+    try {
+        source.getSeasonList(anime)
+    } catch (_: UnsupportedOperationException) {
+        source.getAnimeSeasonUpdate(anime, emptyList(), fetchDetails = false, fetchSeasons = true).seasons
+    }

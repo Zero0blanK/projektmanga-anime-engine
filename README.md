@@ -11,19 +11,19 @@ Aniyomi's anime source API, ported in `engine/src/main/kotlin/eu/kanade/tachiyom
 
 ## Releases
 
-Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds
+Pushing a tag such as `v0.2.0` runs `.github/workflows/release.yml`, which builds
 `projektmanga-anime-engine-<version>.jar` and publishes it with a `.sha256` file as a GitHub
 release. Projekt Manga pins the release it was tested with and checks the jar against the
 SHA-256 GitHub records for the asset.
 
-## Build
+## Build & Test
 
 Needs JDK 21. The first build downloads Gradle and several hundred MB of libraries.
 
 ```powershell
 .\setup.ps1        # or ./setup.sh on Linux/macOS
 cd upstream
-.\gradlew.bat :anime-engine:shadowJar -PengineVersion=0.1.0
+.\gradlew.bat :anime-engine:test :anime-engine:shadowJar -PengineVersion=0.2.0
 ```
 
 The jar lands in `engine/build/release/`.
@@ -35,27 +35,42 @@ Projekt Manga starts it for you. To run it by hand:
 ```powershell
 $env:ANIME_ENGINE_TOKEN = "<32+ random characters>"
 $env:ANIME_ENGINE_DATA = "<folder for installed extensions>"
-java -jar engine/build/release/projektmanga-anime-engine-0.1.0.jar
+java -jar engine/build/release/projektmanga-anime-engine-0.2.0.jar
 ```
 
-It listens on 127.0.0.1 only (`ANIME_ENGINE_PORT`, or a free port) and prints
-`ANIME_ENGINE_LISTENING port=<n> version=<v>` when ready. Every request needs
-`Authorization: Bearer <token>`. JSON API:
+Optional environment variables:
+
+- `ANIME_ENGINE_PORT` — loopback port to bind (`0` or absent picks a free port)
+- `ANIME_ENGINE_MAX_HOSTERS` — max hosters queried per episode (`1..24`, default `10`)
+- `ANIME_ENGINE_REQUEST_TIMEOUT_MS` — per-request timeout in ms (default `45000`)
+- `ANIME_ENGINE_VIDEOS_TIMEOUT_MS` — video resolution timeout in ms (default `90000`)
+
+It listens on 127.0.0.1 only and prints `ANIME_ENGINE_LISTENING port=<n> version=<v>` when
+ready. Every request needs `Authorization: Bearer <token>`. JSON API:
 
 | Method | Path | Body / query | Answer |
 |---|---|---|---|
-| GET | `/health` | | `{"ok":true,"version"}` |
+| GET | `/health` | | `{"ok":true,"version","uptimeMs","extensions","sources","failedExtensions","capabilities"}` |
 | GET | `/extensions` | | installed extensions and their sources |
-| POST | `/extensions` | `{"apkUrl","pkg"}` (https only; the APK must be that package) | the installed extension |
+| POST | `/extensions` | `{"apkUrl","pkg"}` (https only, SSRF-checked; atomic upgrade with rollback) | the installed extension |
 | DELETE | `/extensions/{pkg}` | | `{"ok":true}` |
+| GET | `/extensions/{pkg}/icon` | | extracted APK launcher icon (`image/png`, `image/webp`, or `image/jpeg`) |
 | GET | `/sources/{id}/popular`, `/latest` | `?page=` | `{"animes":[…],"hasNextPage"}` |
-| GET | `/sources/{id}/search` | `?q=&page=` | same |
-| POST | `/sources/{id}/details` | `{"url","title"}` | one anime |
-| POST | `/sources/{id}/episodes` | `{"url","title"}` | episodes |
-| POST | `/sources/{id}/videos` | `{"url","name"}` (an episode) | videos with `headers` and `subtitles` |
+| GET | `/sources/{id}/filters` | | Aniyomi `AnimeFilterList` serialized by position |
+| GET | `/sources/{id}/search` | `?q=&page=` | `{"animes":[…],"hasNextPage"}` |
+| POST | `/sources/{id}/search` | `?page=`, `{"query","filters":[…]}` | filtered search page |
+| GET | `/sources/{id}/preferences` | | source `PreferenceScreen` entries (for `ConfigurableAnimeSource`) |
+| POST | `/sources/{id}/preferences` | `{"position"\|"key","value"}` | updated preference entries (reloads source automatically) |
+| POST | `/sources/{id}/details` | `{"url","title","thumbnailUrl?"}` | anime metadata (with lib 17 `getAnimeEpisodeUpdate` fallback) |
+| POST | `/sources/{id}/episodes` | `{"url","title"}` | episodes (`filler`, `summary`, `previewUrl`, `scanlator`, …) |
+| POST | `/sources/{id}/seasons` | `{"url","title"}` | seasons (for `FetchType.Seasons` sources) |
+| POST | `/sources/{id}/related` | `{"url","title"}` | related anime groups (for `supportsRelatedAnime` sources) |
+| POST | `/sources/{id}/resolve-url` | `{"url"}` | resolved anime or episode (for `ResolvableAnimeSource`) |
+| POST | `/sources/{id}/videos` | `{"url","name"}` (an episode) | concurrently resolved videos with `headers`, `subtitles`, `audioTracks`, `preferred`, `resolution`, `bitrate`, `timestamps`, `hoster` |
 
-Errors are `{"error": "..."}`: 400 for a bad request or a refused APK, 404 for an unknown
-source, 502 when the extension itself fails.
+Errors are `{"error": "..."}`: 400 for a bad request or a refused APK, 401 for missing/invalid
+bearer auth, 404 for an unknown source or missing icon, 413 for an oversized body, 502 when the
+extension itself fails, and 504 when an upstream source times out.
 
 ## Probe one APK
 
@@ -63,8 +78,9 @@ source, 502 when the extension itself fails.
 .\gradlew.bat :anime-engine:probe --args="<path or URL of an Aniyomi .apk>"
 ```
 
-Prints `ok`/`FAIL` per step (manifest, dex2jar, class load, popular, episodes, videos). A
-`FAIL` line names the missing class or call.
+Prints `ok`/`FAIL` with elapsed time per step (manifest, dex2jar, class load, filters,
+preferences, popular, episodes, videos with audio/subtitle/timestamp counts). A `FAIL` line
+names the missing class or call.
 
 Extensions are third-party code and run with your user's permissions: only install them
 from repositories you trust.

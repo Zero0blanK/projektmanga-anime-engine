@@ -20,6 +20,8 @@ dependencies {
     implementation(libs.bundles.okhttp)
     implementation(libs.android.stubs)
     implementation(libs.injekt)
+    implementation(libs.bouncycastle)
+    implementation(libs.asm)
     // HttpServer in the anime source API serves local video to the player.
     implementation("org.nanohttpd:nanohttpd:2.3.1")
     testImplementation(libs.bundles.sharedTest)

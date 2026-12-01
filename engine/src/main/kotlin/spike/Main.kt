@@ -2,6 +2,7 @@ package spike
 
 import engine.LocalHttpServers
 import engine.bootstrapSuwayomi
+import engine.fixConvertedJarBytecode
 import engine.listSourcePreferences
 import engine.resolveEpisodeVideos
 import engine.serializeFilters
@@ -53,7 +54,10 @@ private fun spike(args: Array<String>) {
     val className = if (declared.startsWith(".")) info.packageName + declared else declared
 
     val jar = work / "extension.jar"
-    step("dex2jar") { PackageTools.dex2jar(apk, jar) } ?: return
+    step("dex2jar") {
+        PackageTools.dex2jar(apk, jar)
+        fixConvertedJarBytecode(jar)
+    } ?: return
     val instance = step("load $className") { runBlocking { PackageTools.loadExtensionSources(jar, className) } } ?: return
     val sources: List<AnimeSource> =
         when (instance) {

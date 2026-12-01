@@ -1,8 +1,10 @@
 package engine
 
+import android.os.Looper
 import eu.kanade.tachiyomi.App
 import eu.kanade.tachiyomi.createAppModule
 import eu.kanade.tachiyomi.network.NetworkHelper
+import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.koin.core.context.startKoin
 import suwayomi.tachidesk.server.ApplicationDirs
 import suwayomi.tachidesk.server.ServerConfig
@@ -18,16 +20,58 @@ import xyz.nulldev.ts.config.CONFIG_PREFIX
 import xyz.nulldev.ts.config.GlobalConfigManager
 import xyz.nulldev.ts.config.configManagerModule
 import java.nio.file.Path
+import java.security.Security
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.createDirectories
 import kotlin.io.path.div
 
+private val mainLooperLock = Any()
+
+/**
+ * Starts Android's main [Looper] on a dedicated daemon thread and waits until
+ * `Looper.getMainLooper()` is initialized so extensions creating `Handler(Looper.getMainLooper())`,
+ * using `Dispatchers.Main`, or invoking `WebView` never hit a null looper.
+ */
+@Suppress("DEPRECATION")
+fun ensureMainLooper() {
+    if (Looper.getMainLooper() != null) return
+    synchronized(mainLooperLock) {
+        if (Looper.getMainLooper() != null) return
+        val ready = CountDownLatch(1)
+        val thread =
+            Thread(
+                {
+                    Looper.prepareMainLooper()
+                    ready.countDown()
+                    Looper.loop()
+                },
+                "android-main-looper",
+            )
+        thread.isDaemon = true
+        thread.start()
+        ready.await(5, TimeUnit.SECONDS)
+    }
+}
+
+/** Ensures BouncyCastle is registered for extensions using `AES/CBC/PKCS7Padding`. */
+fun ensureCryptoProvider() {
+    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+        Security.addProvider(BouncyCastleProvider())
+    }
+}
+
 /**
  * Suwayomi's own start-up (as in its ApplicationTest), minus its database and web server:
- * the Android compatibility layer, config, and the network helper extensions use.
- * Extension preferences and caches live under [dataDir].
+ * Android's main Looper, BouncyCastle crypto provider, Android compatibility layer, config,
+ * and the network helper extensions use. Extension preferences and caches live under [dataDir].
  */
 fun bootstrapSuwayomi(dataDir: Path) {
+    Locale.setDefault(Locale.ENGLISH)
+    ensureMainLooper()
+    ensureCryptoProvider()
     System.setProperty("$CONFIG_PREFIX.server.rootDir", (dataDir / "suwayomi").absolutePathString())
     SettingsRegistry.clear()
     ConfigTypeRegistration.registerCustomTypes()
@@ -38,5 +82,6 @@ fun bootstrapSuwayomi(dataDir: Path) {
     startKoin { modules(createAppModule(app), androidCompatModule(), configManagerModule(), serverModule(dirs)) }
     AndroidCompatInitializer().init()
     androidCompat.startApp(app)
-    Injekt.get<NetworkHelper>()
+    val network = Injekt.get<NetworkHelper>()
+    System.setProperty("http.agent", network.defaultUserAgentProvider())
 }

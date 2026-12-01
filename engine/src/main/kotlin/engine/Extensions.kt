@@ -177,6 +177,7 @@ class Extensions(
                 // Convert and verify in a staged jar BEFORE touching the active extension.
                 stagedJar.deleteIfExists()
                 PackageTools.dex2jar(apk, stagedJar)
+                fixConvertedJarBytecode(stagedJar)
                 validateStagedJar(stagedJar, record.className)
 
                 // Swap into place under lock, keeping a backup jar so rollback works if load fails.
@@ -280,7 +281,15 @@ class Extensions(
     private fun load(record: InstalledExtension) {
         val jar = jarOf(record.pkg)
         if (!jar.exists()) throw ExtensionError("${record.pkg} has no converted jar")
-        val instance = runBlocking { PackageTools.loadExtensionSources(jar, record.className) }
+        val instance =
+            try {
+                runBlocking { PackageTools.loadExtensionSources(jar, record.className) }
+            } catch (_: VerifyError) {
+                // Self-heal jars converted before StackMapTable repair existed.
+                PackageTools.jarLoaderMap.remove(jar.absolutePathString())?.close()
+                fixConvertedJarBytecode(jar)
+                runBlocking { PackageTools.loadExtensionSources(jar, record.className) }
+            }
         val sources = extractCatalogueSources(instance, record.className)
         installed[record.pkg] = record to sources
         for (source in sources) {

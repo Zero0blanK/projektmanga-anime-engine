@@ -51,6 +51,8 @@ Optional environment variables:
 - `ANIME_ENGINE_MAX_HOSTERS` — max hosters queried per episode (`1..24`, default `10`)
 - `ANIME_ENGINE_REQUEST_TIMEOUT_MS` — per-request timeout in ms (default `45000`)
 - `ANIME_ENGINE_VIDEOS_TIMEOUT_MS` — video resolution timeout in ms (default `90000`)
+- `ANIME_ENGINE_CACHE_TTL_MS` — how long popular/latest pages and details are reused (`0..3600000`,
+  default `300000`; `0` turns the cache off). Add `?fresh=1` to any of those requests to skip it.
 
 It listens on 127.0.0.1 only and prints `ANIME_ENGINE_LISTENING port=<n> version=<v>` when
 ready. Every request needs `Authorization: Bearer <token>`. JSON API:
@@ -62,18 +64,18 @@ ready. Every request needs `Authorization: Bearer <token>`. JSON API:
 | POST | `/extensions` | `{"apkUrl","pkg"}` (https only, SSRF-checked; atomic upgrade with rollback) | the installed extension |
 | DELETE | `/extensions/{pkg}` | | `{"ok":true}` |
 | GET | `/extensions/{pkg}/icon` | | extracted APK launcher icon (`image/png`, `image/webp`, or `image/jpeg`) |
-| GET | `/sources/{id}/popular`, `/latest` | `?page=` | `{"animes":[…],"hasNextPage"}` |
+| GET | `/sources/{id}/popular`, `/latest` | `?page=`, `?fresh=1` | `{"animes":[…],"hasNextPage"}` |
 | GET | `/sources/{id}/filters` | | Aniyomi `AnimeFilterList` serialized by position |
 | GET | `/sources/{id}/search` | `?q=&page=` | `{"animes":[…],"hasNextPage"}` |
 | POST | `/sources/{id}/search` | `?page=`, `{"query","filters":[…]}` | filtered search page |
 | GET | `/sources/{id}/preferences` | | source `PreferenceScreen` entries (for `ConfigurableAnimeSource`) |
 | POST | `/sources/{id}/preferences` | `{"position"\|"key","value"}` | updated preference entries (reloads source automatically) |
-| POST | `/sources/{id}/details` | `{"url","title","thumbnailUrl?"}` | anime metadata (with lib 17 `getAnimeEpisodeUpdate` fallback) |
+| POST | `/sources/{id}/details` | `?fresh=1`, `{"url","title","thumbnailUrl?"}` | anime metadata (with lib 17 `getAnimeEpisodeUpdate` fallback) |
 | POST | `/sources/{id}/episodes` | `{"url","title"}` | episodes (`filler`, `summary`, `previewUrl`, `scanlator`, …) |
 | POST | `/sources/{id}/seasons` | `{"url","title"}` | seasons (for `FetchType.Seasons` sources) |
 | POST | `/sources/{id}/related` | `{"url","title"}` | related anime groups (for `supportsRelatedAnime` sources) |
 | POST | `/sources/{id}/resolve-url` | `{"url"}` | resolved anime or episode (for `ResolvableAnimeSource`) |
-| POST | `/sources/{id}/videos` | `{"url","name"}` (an episode) | concurrently resolved videos with `headers`, `subtitles`, `audioTracks`, `preferred`, `resolution`, `bitrate`, `timestamps`, `hoster` |
+| POST | `/sources/{id}/videos` | `?first=1` (answer once one hoster has a playable video), `{"url","name"}` (an episode) | concurrently resolved videos with `headers`, `subtitles`, `audioTracks`, `preferred`, `resolution`, `bitrate`, `timestamps`, `hoster` |
 
 Errors are `{"error": "..."}`: 400 for a bad request or a refused APK, 401 for missing/invalid
 bearer auth, 404 for an unknown source or missing icon, 413 for an oversized body, 502 when the

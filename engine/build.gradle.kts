@@ -53,6 +53,8 @@ tasks {
             description = "Builds the thin engine jar (without third-party/Suwayomi dependencies)."
             dependsOn(classes)
             from(sourceSets["main"].output)
+            // The `probe` debugging tool stays out of what users download.
+            exclude("spike/**")
             isPreserveFileTimestamps = false
             isReproducibleFileOrder = true
             archiveBaseName.set("projektmanga-anime-engine")

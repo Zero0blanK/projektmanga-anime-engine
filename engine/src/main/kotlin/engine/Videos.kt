@@ -7,14 +7,23 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 /** How many servers ("hosters") of one episode are queried for videos. */
 private val MAX_HOSTERS: Int =
@@ -90,6 +99,8 @@ suspend fun resolveEpisodeVideos(
     localServers: LocalHttpServers? = null,
     hosterTimeoutMs: Long = HOSTER_TIMEOUT_MS,
     videoTimeoutMs: Long = VIDEO_TIMEOUT_MS,
+    /** Answer as soon as one hoster yields a playable video instead of waiting for all of them. */
+    firstOnly: Boolean = false,
 ): List<ResolvedVideo> {
     val hosters =
         try {
@@ -116,30 +127,47 @@ suspend fun resolveEpisodeVideos(
         }
 
     val hosterGate = Semaphore(HOSTER_CONCURRENCY)
-    val collected =
-        coroutineScope {
-            sortedHosters
-                .take(MAX_HOSTERS)
-                .map { hoster ->
-                    async {
-                        hosterGate.withPermit {
-                            val label = hoster.hosterName.takeIf { it.isNotBlank() && it != Hoster.NO_HOSTER_LIST }
-                            val listed =
-                                withTimeoutOrNull(hosterTimeoutMs) {
-                                    runCatching {
-                                        hoster.videoList ?: source.getVideoList(hoster)
-                                    }.onFailure { err ->
-                                        if (err is CancellationException) throw err
-                                    }.getOrDefault(emptyList())
-                                }.orEmpty()
-                            resolveVideosConcurrently(source, listed, hosterName = label, videoTimeoutMs = videoTimeoutMs)
-                        }
-                    }
-                }.awaitAll()
-                .flatten()
+    val picked = sortedHosters.take(MAX_HOSTERS)
+    // Kept in hoster order whichever hoster answers first.
+    val results = AtomicReferenceArray<List<Pair<Video, String?>>>(picked.size)
+    val firstPlayable = CompletableDeferred<Unit>()
+    // Detached so "first" mode can answer without waiting for slow hosters to notice cancellation.
+    val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    val jobs =
+        picked.mapIndexed { index, hoster ->
+            scope.launch {
+                hosterGate.withPermit {
+                    val label = hoster.hosterName.takeIf { it.isNotBlank() && it != Hoster.NO_HOSTER_LIST }
+                    val listed =
+                        withTimeoutOrNull(hosterTimeoutMs) {
+                            runCatching {
+                                hoster.videoList ?: source.getVideoList(hoster)
+                            }.onFailure { err ->
+                                if (err is CancellationException) throw err
+                            }.getOrDefault(emptyList())
+                        }.orEmpty()
+                    val resolved = resolveVideosConcurrently(source, listed, hosterName = label, videoTimeoutMs = videoTimeoutMs)
+                    results.set(index, resolved)
+                    if (firstOnly && resolved.isNotEmpty()) firstPlayable.complete(Unit)
+                }
+            }
         }
+    try {
+        val all = scope.launch { jobs.joinAll() }
+        if (firstOnly) {
+            select {
+                firstPlayable.onAwait {}
+                all.onJoin {}
+            }
+        } else {
+            all.join()
+        }
+    } finally {
+        scope.cancel()
+    }
 
-    return finalizeVideos(source, collected, localServers)
+    // Snapshot: in "first" mode cancelled hosters may still write late results.
+    return finalizeVideos(source, (0 until results.length()).mapNotNull { results.get(it) }.flatten(), localServers)
 }
 
 /** Convenience helper preserving the original `List<Video>` signature (e.g. for `spike.MainKt`). */

@@ -47,6 +47,7 @@ class ApiTest {
         var lastSearchQuery: String = ""
         var lastSeasonIndex: Int = -1
         var throwStackOverflowOnPopular: Boolean = false
+        var popularCalls: Int = 0
 
         override fun getFilterList(): AnimeFilterList = AnimeFilterList(FakeSelect())
 
@@ -62,6 +63,7 @@ class ApiTest {
 
         override suspend fun getPopularAnime(page: Int): AnimesPage {
             if (throwStackOverflowOnPopular) throw StackOverflowError("regex backtracking")
+            popularCalls++
             return AnimesPage(
                 listOf(
                     SAnime.create().apply {
@@ -310,6 +312,39 @@ class ApiTest {
                 assertTrue(statusLine.contains(" 400 "), "Expected 400 response, got: $statusLine")
             }
         }
+
+    @Test
+    fun `reuses popular pages until fresh is asked for and answers first-mode videos`() =
+        withServer { baseUrl, source ->
+            assertEquals(200, request(baseUrl, "GET", "/sources/4242/popular?page=1").statusCode())
+            assertEquals(200, request(baseUrl, "GET", "/sources/4242/popular?page=1").statusCode())
+            assertEquals(1, source.popularCalls)
+            assertEquals(200, request(baseUrl, "GET", "/sources/4242/popular?page=2").statusCode())
+            assertEquals(2, source.popularCalls)
+            assertEquals(200, request(baseUrl, "GET", "/sources/4242/popular?page=1&fresh=1").statusCode())
+            assertEquals(3, source.popularCalls)
+
+            val first = request(baseUrl, "POST", "/sources/4242/videos?first=1", body = """{"url":"/ep/1","name":"Ep 1"}""")
+            assertEquals(200, first.statusCode())
+            assertEquals(1, json.parseToJsonElement(first.body()).jsonArray.size)
+        }
+
+    @Test
+    fun `response cache expires entries and drops one source at a time`() {
+        var now = 0L
+        val cache = ResponseCache(ttlMs = 1_000, maxEntries = 3, now = { now })
+        cache.put("1|popular|1", "a")
+        cache.put("2|popular|1", "b")
+        assertEquals("a", cache.get("1|popular|1"))
+        cache.dropSource(1)
+        assertEquals(null, cache.get("1|popular|1"))
+        assertEquals("b", cache.get("2|popular|1"))
+        now = 1_000
+        assertEquals(null, cache.get("2|popular|1"))
+        repeat(4) { cache.put("3|latest|$it", "x") }
+        assertEquals("x", cache.get("3|latest|3"))
+        assertEquals(null, ResponseCache(ttlMs = 0).apply { put("1|a", "x") }.get("1|a"))
+    }
 
     @Test
     fun `returns 502 json instead of dropping socket when an extension triggers StackOverflowError`() =

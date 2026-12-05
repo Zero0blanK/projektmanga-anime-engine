@@ -25,6 +25,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 @Serializable
@@ -168,6 +169,8 @@ private val ENGINE_CAPABILITIES =
         "related",
         "resolveUrl",
         "localHttpServer",
+        "videosFirst",
+        "responseCache",
     )
 
 private val json =
@@ -183,6 +186,42 @@ private val REQUEST_TIMEOUT_MS: Long =
     System.getenv("ANIME_ENGINE_REQUEST_TIMEOUT_MS")?.toLongOrNull()?.coerceIn(5_000L, 180_000L) ?: 45_000L
 private val VIDEOS_TIMEOUT_MS: Long =
     System.getenv("ANIME_ENGINE_VIDEOS_TIMEOUT_MS")?.toLongOrNull()?.coerceIn(10_000L, 240_000L) ?: 90_000L
+
+/** How long popular/latest pages and details are reused before asking the site again. */
+private val CACHE_TTL_MS: Long =
+    System.getenv("ANIME_ENGINE_CACHE_TTL_MS")?.toLongOrNull()?.coerceIn(0L, 3_600_000L) ?: 300_000L
+
+/** Answers by key for [ttlMs]; keys start with the source id so a source's entries can be dropped together. */
+class ResponseCache(
+    private val ttlMs: Long,
+    private val maxEntries: Int = 512,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private val entries = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    fun get(key: String): String? {
+        val (at, body) = entries[key] ?: return null
+        if (now() - at >= ttlMs) {
+            entries.remove(key)
+            return null
+        }
+        return body
+    }
+
+    fun put(
+        key: String,
+        body: String,
+    ) {
+        if (ttlMs <= 0) return
+        // shortcut: drops everything when full instead of LRU eviction; fine for a single local user.
+        if (entries.size >= maxEntries) entries.clear()
+        entries[key] = now() to body
+    }
+
+    fun dropSource(sourceId: Long) = entries.keys.removeIf { it.startsWith("$sourceId|") }
+
+    fun clear() = entries.clear()
+}
 
 private fun SAnime.safeUrl(): String = runCatching { url }.getOrDefault("")
 
@@ -245,6 +284,7 @@ class Api(
     private val extensions: ExtensionStore,
     private val token: String,
     private val startedAtMs: Long = System.currentTimeMillis(),
+    private val cache: ResponseCache = ResponseCache(CACHE_TTL_MS),
 ) {
     fun start(port: Int): HttpServer {
         val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0)
@@ -408,10 +448,12 @@ class Api(
             method == "POST" && path == listOf("extensions") -> {
                 val install = body(exchange, InstallBody.serializer())
                 val installed = extensions.install(install.apkUrl, install.pkg)
+                cache.clear()
                 ResponsePayload.JsonText(json.encodeToString(ExtensionDto.serializer(), extensionJson(installed.pkg)))
             }
             method == "DELETE" && path.size == 2 && path[0] == "extensions" -> {
                 extensions.remove(path[1])
+                cache.clear()
                 ResponsePayload.JsonText(OK)
             }
             method == "GET" && path.size == 3 && path[0] == "extensions" && path[2] == "icon" -> {
@@ -446,15 +488,30 @@ class Api(
         exchange: HttpExchange,
     ): String {
         val timeoutMs = if (action == "videos") VIDEOS_TIMEOUT_MS else REQUEST_TIMEOUT_MS
+        val fresh = query(exchange)["fresh"] == "1"
+
+        suspend fun cached(
+            key: String,
+            load: suspend () -> String,
+        ): String {
+            val fullKey = "${source.id}|$key"
+            if (!fresh) cache.get(fullKey)?.let { return it }
+            return load().also { cache.put(fullKey, it) }
+        }
+
         return runBlocking {
             withTimeout(timeoutMs) {
                 when {
                     method == "GET" && action == "popular" ->
-                        json.encodeToString(PageDto.serializer(), source.getPopularAnime(page(exchange)).dto())
+                        cached("popular|${page(exchange)}") {
+                            json.encodeToString(PageDto.serializer(), source.getPopularAnime(page(exchange)).dto())
+                        }
 
                     method == "GET" && action == "latest" -> {
                         if (!source.supportsLatest) throw HttpError(400, "Source ${source.id} does not support latest updates")
-                        json.encodeToString(PageDto.serializer(), source.getLatestUpdates(page(exchange)).dto())
+                        cached("latest|${page(exchange)}") {
+                            json.encodeToString(PageDto.serializer(), source.getLatestUpdates(page(exchange)).dto())
+                        }
                     }
 
                     method == "GET" && action == "filters" ->
@@ -478,6 +535,7 @@ class Api(
                     method == "POST" && action == "preferences" -> {
                         val update = body(exchange, PreferenceUpdateBody.serializer())
                         val changed = updateSourcePreference(source, update)
+                        if (changed) cache.dropSource(source.id)
                         val refreshed =
                             if (changed) {
                                 val pkg = extensions.packageOf(source.id)
@@ -494,19 +552,21 @@ class Api(
 
                     method == "POST" && action == "details" -> {
                         val item = body(exchange, ItemBody.serializer())
-                        val anime =
-                            SAnime.create().apply {
-                                url = item.url
-                                title = item.title
-                                thumbnail_url = item.thumbnailUrl
+                        cached("details|${item.url}|${item.title}|${item.thumbnailUrl}") {
+                            val anime =
+                                SAnime.create().apply {
+                                    url = item.url
+                                    title = item.title
+                                    thumbnail_url = item.thumbnailUrl
+                                }
+                            val details = fetchAnimeDetailsCompat(source, anime)
+                            if (details.safeUrl().isBlank()) details.url = item.url
+                            if (details.safeTitle().isBlank()) details.title = item.title
+                            if (details.thumbnail_url.isNullOrBlank() && !item.thumbnailUrl.isNullOrBlank()) {
+                                details.thumbnail_url = item.thumbnailUrl
                             }
-                        val details = fetchAnimeDetailsCompat(source, anime)
-                        if (details.safeUrl().isBlank()) details.url = item.url
-                        if (details.safeTitle().isBlank()) details.title = item.title
-                        if (details.thumbnail_url.isNullOrBlank() && !item.thumbnailUrl.isNullOrBlank()) {
-                            details.thumbnail_url = item.thumbnailUrl
+                            json.encodeToString(AnimeDto.serializer(), details.dto())
                         }
-                        json.encodeToString(AnimeDto.serializer(), details.dto())
                     }
 
                     method == "POST" && action == "episodes" -> {
@@ -570,7 +630,12 @@ class Api(
                                 name = item.name
                             }
                         val videos =
-                            resolveEpisodeVideos(source, episode, extensions.localServers).map { resolved ->
+                            resolveEpisodeVideos(
+                                source,
+                                episode,
+                                extensions.localServers,
+                                firstOnly = query(exchange)["first"] == "1",
+                            ).map { resolved ->
                                 val video = resolved.video
                                 VideoDto(
                                     url = video.videoUrl,

@@ -324,6 +324,7 @@ class Extensions(
     ) {
         var currentUri = initialUri
         for (hop in 0..MAX_REDIRECTS) {
+            requirePublicHost(currentUri)
             val request =
                 HttpRequest
                     .newBuilder(currentUri)
@@ -390,13 +391,29 @@ internal fun validateApkUri(rawUrl: String): URI {
     val isIpLiteral = bareHost.all { it.isDigit() || it == '.' } || ':' in bareHost
     if (isIpLiteral) {
         val address = runCatching { InetAddress.getByName(bareHost) }.getOrNull()
-        if (address != null &&
-            (address.isLoopbackAddress || address.isAnyLocalAddress || address.isLinkLocalAddress || address.isSiteLocalAddress)
-        ) {
+        if (address != null && isBlockedAddress(address)) {
             throw ExtensionError("The APK URL host is not allowed")
         }
     }
     return uri
+}
+
+internal fun isBlockedAddress(address: InetAddress): Boolean =
+    address.isLoopbackAddress || address.isAnyLocalAddress || address.isLinkLocalAddress ||
+        address.isSiteLocalAddress || address.isMulticastAddress ||
+        // IPv6 unique-local fc00::/7
+        (address is java.net.Inet6Address && (address.address[0].toInt() and 0xFE) == 0xFC)
+
+/** Refuses a host name that resolves to a local or private address (DNS-based SSRF). */
+internal fun requirePublicHost(
+    uri: URI,
+    resolve: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+) {
+    val host = uri.host.removePrefix("[").removeSuffix("]")
+    val addresses =
+        runCatching { resolve(host) }.getOrNull()
+            ?: throw ExtensionError("Could not resolve ${uri.host}")
+    if (addresses.any(::isBlockedAddress)) throw ExtensionError("The APK URL host is not allowed")
 }
 
 internal fun streamWithLimit(

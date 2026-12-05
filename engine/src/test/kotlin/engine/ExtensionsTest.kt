@@ -30,6 +30,20 @@ class ExtensionsTest {
     }
 
     @Test
+    fun `refuses host names that resolve to local or private addresses`() {
+        val uri = java.net.URI("https://cdn.example/ext.apk")
+        fun resolvingTo(vararg ips: String): (String) -> Array<java.net.InetAddress> =
+            { _ -> ips.map { java.net.InetAddress.getByName(it) }.toTypedArray() }
+
+        requirePublicHost(uri, resolvingTo("140.82.112.3"))
+        assertFailsWith<ExtensionError> { requirePublicHost(uri, resolvingTo("140.82.112.3", "127.0.0.1")) }
+        assertFailsWith<ExtensionError> { requirePublicHost(uri, resolvingTo("10.0.0.8")) }
+        assertFailsWith<ExtensionError> { requirePublicHost(uri, resolvingTo("169.254.169.254")) }
+        assertFailsWith<ExtensionError> { requirePublicHost(uri, resolvingTo("fd00::1")) }
+        assertFailsWith<ExtensionError> { requirePublicHost(uri) { throw java.net.UnknownHostException(it) } }
+    }
+
+    @Test
     fun `streamWithLimit enforces byte cap and rejects empty payloads`() {
         val tmp = Files.createTempFile("ext-stream-", ".bin")
         try {

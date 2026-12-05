@@ -123,6 +123,35 @@ class VideosTest {
     }
 
     @Test
+    fun `first mode answers with the first playable hoster without waiting for slow ones`() = runBlocking {
+        val source =
+            object : StubSource() {
+                override suspend fun getHosterList(episode: SEpisode): List<Hoster> =
+                    listOf(Hoster("https://h1", "Slow"), Hoster("https://h2", "Empty"), Hoster("https://h3", "Fast"))
+
+                override suspend fun getVideoList(hoster: Hoster): List<Video> =
+                    when (hoster.hosterName) {
+                        "Slow" -> {
+                            delay(3_000)
+                            listOf(Video(videoUrl = "https://cdn.example/slow.m3u8", videoTitle = "Slow", initialized = true))
+                        }
+                        "Empty" -> emptyList()
+                        else -> {
+                            delay(100)
+                            listOf(Video(videoUrl = "https://cdn.example/fast.m3u8", videoTitle = "Fast", initialized = true))
+                        }
+                    }
+            }
+
+        val start = System.nanoTime()
+        val resolved = resolveEpisodeVideos(source, sampleEpisode(), firstOnly = true)
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+
+        assertEquals(listOf("https://cdn.example/fast.m3u8"), resolved.map { it.video.videoUrl })
+        assertTrue(elapsedMs < 1_500, "Expected first-mode answer under 1500ms, took ${elapsedMs}ms")
+    }
+
+    @Test
     fun `deduplicates identical url and quality keeping richer tracks`() = runBlocking {
         val source =
             object : StubSource() {

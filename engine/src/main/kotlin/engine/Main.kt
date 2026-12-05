@@ -12,6 +12,7 @@ import kotlin.io.path.div
  *   ANIME_ENGINE_MAX_HOSTERS        max hosters queried per episode (1..24, default 10)
  *   ANIME_ENGINE_REQUEST_TIMEOUT_MS per-request timeout in ms (default 45000)
  *   ANIME_ENGINE_VIDEOS_TIMEOUT_MS  video resolution timeout in ms (default 90000)
+ *   ANIME_ENGINE_CACHE_TTL_MS       reuse popular/latest/details answers this long (default 300000, 0 = off)
  * Prints `ANIME_ENGINE_LISTENING port=<n> version=<v>` once ready, for the app to read.
  */
 fun main() {

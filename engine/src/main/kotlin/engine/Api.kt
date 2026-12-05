@@ -281,6 +281,16 @@ class Api(
                 400 to ResponsePayload.JsonText(errorJson(error.message))
             } catch (error: TimeoutCancellationException) {
                 504 to ResponsePayload.JsonText(errorJson("Upstream source timed out"))
+            } catch (_: StackOverflowError) {
+                // Extensions written for Android's ICU regex engine can overflow the JVM's recursive
+                // java.util.regex backtracking stack on large HTML pages; report 502 instead of dropping the socket.
+                System.err.println(
+                    "Extension stack overflow on ${exchange.requestMethod} ${exchange.requestURI.rawPath}",
+                )
+                502 to
+                    ResponsePayload.JsonText(
+                        errorJson("StackOverflowError: extension exceeded JVM stack limit while parsing source response"),
+                    )
             } catch (error: VirtualMachineError) {
                 throw error
             } catch (error: Throwable) {

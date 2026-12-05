@@ -46,6 +46,7 @@ class ApiTest {
 
         var lastSearchQuery: String = ""
         var lastSeasonIndex: Int = -1
+        var throwStackOverflowOnPopular: Boolean = false
 
         override fun getFilterList(): AnimeFilterList = AnimeFilterList(FakeSelect())
 
@@ -59,8 +60,9 @@ class ApiTest {
         @Deprecated("Deprecated in interface")
         override fun fetchLatestUpdates(page: Int): Observable<AnimesPage> = throw UnsupportedOperationException()
 
-        override suspend fun getPopularAnime(page: Int) =
-            AnimesPage(
+        override suspend fun getPopularAnime(page: Int): AnimesPage {
+            if (throwStackOverflowOnPopular) throw StackOverflowError("regex backtracking")
+            return AnimesPage(
                 listOf(
                     SAnime.create().apply {
                         url = "/anime/1"
@@ -69,6 +71,7 @@ class ApiTest {
                 ),
                 hasNextPage = false,
             )
+        }
 
         override suspend fun getLatestUpdates(page: Int) = getPopularAnime(page)
 
@@ -306,5 +309,14 @@ class ApiTest {
                 val statusLine = socket.getInputStream().bufferedReader().readLine().orEmpty()
                 assertTrue(statusLine.contains(" 400 "), "Expected 400 response, got: $statusLine")
             }
+        }
+
+    @Test
+    fun `returns 502 json instead of dropping socket when an extension triggers StackOverflowError`() =
+        withServer { baseUrl, source ->
+            source.throwStackOverflowOnPopular = true
+            val resp = request(baseUrl, "GET", "/sources/4242/popular")
+            assertEquals(502, resp.statusCode())
+            assertTrue(resp.body().contains("StackOverflowError"))
         }
 }

@@ -11,10 +11,16 @@ Aniyomi's anime source API, ported in `engine/src/main/kotlin/eu/kanade/tachiyom
 
 ## Releases
 
-Pushing a tag such as `v0.2.0` runs `.github/workflows/release.yml`, which builds
-`projektmanga-anime-engine-<version>.jar` and publishes it with a `.sha256` file as a GitHub
-release. Projekt Manga pins the release it was tested with and checks the jar against the
-SHA-256 GitHub records for the asset.
+Pushing a tag such as `v0.3.0` runs `.github/workflows/release.yml`, which builds two split jars
+and publishes them with `.sha256` files as a GitHub release:
+
+- `projektmanga-anime-engine-<version>.jar` — thin engine jar (~300 KB) containing only this
+  repository's engine and source-API code.
+- `projektmanga-anime-engine-libs.jar` — deterministic runtime libraries jar containing Suwayomi's
+  compatibility layer and dependencies. Because its zip order and timestamps are normalized, its
+  SHA-256 stays identical across engine-only updates, so Projekt Manga skips re-downloading it.
+
+Projekt Manga verifies every downloaded asset against the SHA-256 digest recorded by GitHub.
 
 ## Build & Test
 
@@ -23,19 +29,20 @@ Needs JDK 21. The first build downloads Gradle and several hundred MB of librari
 ```powershell
 .\setup.ps1        # or ./setup.sh on Linux/macOS
 cd upstream
-.\gradlew.bat :anime-engine:test :anime-engine:shadowJar -PengineVersion=0.2.0
+.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets -PengineVersion=0.3.0
 ```
 
-The jar lands in `engine/build/release/`.
+Both jars land in `engine/build/release/`. (To build a single self-contained fat jar locally, run
+`:anime-engine:shadowJar`; it lands in `engine/build/fat/`.)
 
 ## Run
 
-Projekt Manga starts it for you. To run it by hand:
+Projekt Manga starts it for you. To run the split jars by hand:
 
 ```powershell
 $env:ANIME_ENGINE_TOKEN = "<32+ random characters>"
 $env:ANIME_ENGINE_DATA = "<folder for installed extensions>"
-java -jar engine/build/release/projektmanga-anime-engine-0.2.0.jar
+java -cp "engine/build/release/projektmanga-anime-engine-0.3.0.jar;engine/build/release/projektmanga-anime-engine-libs.jar" engine.MainKt
 ```
 
 Optional environment variables:

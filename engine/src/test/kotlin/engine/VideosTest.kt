@@ -150,4 +150,17 @@ class VideosTest {
         assertEquals(1, resolved[0].video.audioTracks.size)
         assertEquals(1, resolved[0].video.subtitleTracks.size)
     }
+
+    @Test
+    fun `default AnimeCatalogueSource getHosterList falls back to getVideoList without recursing`() = runBlocking {
+        val source =
+            object : StubSource() {
+                override suspend fun getVideoList(episode: SEpisode): List<Video> =
+                    listOf(Video(videoUrl = "https://cdn.example/direct.m3u8", videoTitle = "Direct", initialized = true))
+            }
+
+        val resolved = resolveEpisodeVideos(source, sampleEpisode())
+        assertEquals(1, resolved.size)
+        assertEquals("https://cdn.example/direct.m3u8", resolved[0].video.videoUrl)
+    }
 }

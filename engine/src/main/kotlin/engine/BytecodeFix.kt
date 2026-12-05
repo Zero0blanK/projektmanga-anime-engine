@@ -18,13 +18,15 @@ private const val ORIGINAL_SDF = "java/text/SimpleDateFormat"
 private const val REPLACED_SDF = "xyz/nulldev/androidcompat/replace/java/text/SimpleDateFormat"
 
 /**
- * Repairs `StackMapTable` frames, array types, `ldc` class constants, and `invokedynamic`
- * descriptors left pointing at `java/text/SimpleDateFormat` by Suwayomi's `BytecodeEditor`.
+ * Rewrites all `java/text/SimpleDateFormat` references — including `StackMapTable` frames,
+ * method/field instructions, array types, `ldc` class constants, and `invokedynamic`
+ * descriptors — to `xyz/nulldev/androidcompat/replace/java/text/SimpleDateFormat`.
  *
- * `BytecodeEditor.fixAndroidClasses` rewrites instructions/fields/methods to
- * `xyz/nulldev/androidcompat/replace/java/text/SimpleDateFormat` (which extends `DateFormat`,
- * not `java.text.SimpleDateFormat`) with `ClassWriter(cr, 0)`, leaving `StackMapTable` frames
- * un-rewritten and triggering `VerifyError` at branch targets and exception handlers on JDK 21.
+ * `BytecodeEditor.fixAndroidClasses` in Suwayomi rewrites instructions/fields/methods using
+ * `ClassWriter(cr, 0)`, leaving `StackMapTable` frames un-rewritten (which triggers `VerifyError`
+ * at branch targets and exception handlers on JDK 21), and `PackageTools.dex2jar` skips
+ * `BytecodeEditor` altogether whenever dex2jar records a non-fatal method exception.
+ * Running this idempotent pass makes the converted jar self-consistent in both cases.
  */
 fun fixConvertedJarBytecode(jarFile: Path) {
     FileSystems.newFileSystem(jarFile, null as ClassLoader?).use { fs ->
@@ -187,6 +189,36 @@ internal fun repairClassBytecode(bytes: ByteArray): ByteArray? {
                         type: String?,
                     ) {
                         super.visitTypeInsn(opcode, rewriteEmbedded(type))
+                    }
+
+                    override fun visitMethodInsn(
+                        opcode: Int,
+                        owner: String?,
+                        name: String?,
+                        descriptor: String?,
+                        isInterface: Boolean,
+                    ) {
+                        super.visitMethodInsn(
+                            opcode,
+                            rewriteEmbedded(owner),
+                            name,
+                            rewriteEmbedded(descriptor),
+                            isInterface,
+                        )
+                    }
+
+                    override fun visitFieldInsn(
+                        opcode: Int,
+                        owner: String?,
+                        name: String?,
+                        descriptor: String?,
+                    ) {
+                        super.visitFieldInsn(
+                            opcode,
+                            rewriteEmbedded(owner),
+                            name,
+                            rewriteEmbedded(descriptor),
+                        )
                     }
 
                     override fun visitMultiANewArrayInsn(

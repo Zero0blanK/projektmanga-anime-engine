@@ -107,4 +107,31 @@ class BytecodeFixTest {
             jar.deleteIfExists()
         }
     }
+
+    @Test
+    fun `rewrites SimpleDateFormat standalone when BytecodeEditor was skipped by dex2jar`() {
+        val className = "StandaloneDateParser"
+        val jar = Files.createTempFile("sdf-standalone-", ".jar")
+        try {
+            JarOutputStream(Files.newOutputStream(jar)).use { out ->
+                out.putNextEntry(JarEntry("$className.class"))
+                out.write(generateSimpleDateFormatTryCatchClass(className))
+                out.closeEntry()
+            }
+
+            // Do NOT run BytecodeEditor first (simulates dex2jar skipping it on a partial exception).
+            fixConvertedJarBytecode(jar)
+            URLClassLoader(arrayOf(jar.toUri().toURL()), javaClass.classLoader).use { loader ->
+                val fixedClass = Class.forName(className, true, loader)
+                val instance = fixedClass.getDeclaredConstructor().newInstance()
+                val parseDate = fixedClass.getMethod("parseDate", String::class.java)
+                val valid = parseDate.invoke(instance, "2026-01-15") as Long
+                val invalid = parseDate.invoke(instance, "not-a-date") as Long
+                assertEquals(-1L, invalid)
+                assert(valid > 0L)
+            }
+        } finally {
+            jar.deleteIfExists()
+        }
+    }
 }

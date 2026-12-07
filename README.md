@@ -11,7 +11,7 @@ Aniyomi's anime source API, ported in `engine/src/main/kotlin/eu/kanade/tachiyom
 
 ## Releases
 
-Pushing a tag such as `v0.3.0` runs `.github/workflows/release.yml`, which builds two split jars
+Pushing a tag such as `v0.3.1` runs `.github/workflows/release.yml`, which builds two split jars
 and publishes them with `.sha256` files as a GitHub release:
 
 - `projektmanga-anime-engine-<version>.jar` — thin engine jar (~300 KB) containing only this
@@ -29,7 +29,7 @@ Needs JDK 21. The first build downloads Gradle and several hundred MB of librari
 ```powershell
 .\setup.ps1        # or ./setup.sh on Linux/macOS
 cd upstream
-.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets -PengineVersion=0.3.0
+.\gradlew.bat :anime-engine:test :anime-engine:releaseAssets -PengineVersion=0.3.1
 ```
 
 Both jars land in `engine/build/release/`. (To build a single self-contained fat jar locally, run
@@ -42,7 +42,7 @@ Projekt Manga starts it for you. To run the split jars by hand:
 ```powershell
 $env:ANIME_ENGINE_TOKEN = "<32+ random characters>"
 $env:ANIME_ENGINE_DATA = "<folder for installed extensions>"
-java -cp "engine/build/release/projektmanga-anime-engine-0.3.0.jar;engine/build/release/projektmanga-anime-engine-libs.jar" engine.MainKt
+java -cp "engine/build/release/projektmanga-anime-engine-0.3.1.jar;engine/build/release/projektmanga-anime-engine-libs.jar" engine.MainKt
 ```
 
 Optional environment variables:
